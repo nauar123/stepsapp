@@ -23,6 +23,9 @@ import { Camera } from 'expo-camera'
 import { Image } from 'react-native'
 import { useRef } from 'react';
 import { Ionicons } from '@expo/vector-icons';
+import { updateDoc, doc } from 'firebase/firestore'
+import * as ImagePicker from 'expo-image-picker'
+
 
 
 //Login og auth er forskelligt på web og nativenpx expo install expo-av
@@ -35,7 +38,6 @@ if (Platform.OS === "web") {
     persistence: getReactNativePersistence(AsyncStorage)
   })
 }
-
 
 
 
@@ -69,7 +71,7 @@ export default function App() {
 
 
 
-//Alle useEffects samlet her for bedre overblik
+//ALLE USEEFFECTS samlet her for bedre overblik
 
   // listener der holder øje med login
   useEffect(() => {
@@ -83,31 +85,41 @@ export default function App() {
     return () => { unsubscribe() }
   }, [])
 
-// starter skridtælleer
+
+
+// useEffect der henter skridt og lytter efter nye skridt
 useEffect(() => {
 
-  const getSteps = async () => {
+  let subscription
 
-    // henter skridt fra midnat til nu
+  const setupSteps = async () => {
+
     const end = new Date()
-
     const start = new Date()
-    start.setHours(0,0,0,0) // starter fra midnat
+    start.setHours(0,0,0,0)
 
-    // henter skridt fra pedometeret
+    //  henter det du HAR gået allerede
     const result = await Pedometer.getStepCountAsync(start, end)
 
-    // gemmer skridt i state
     setSteps(result.steps)
+
+    //  lytter til nye skridt efter app er åbnet
+    subscription = Pedometer.watchStepCount(stepUpdate => {
+      setSteps(prev => prev + stepUpdate.steps)
+    })
   }
 
-  // kalder funktionen for at hente skridt
-  getSteps()
+  setupSteps()
+
+  return () => {
+    if (subscription) {
+      subscription.remove()
+    }
+  }
 
 }, [])
 
-
-//  useEffect der tjekker om mål er nået, og hvis ja, spiller lyd, viser kamera og gemmer streak i Firestore
+//  useEffect der tjekker om mål er nået, og hvis ja, spiller lyd, viser kamera og gemmer streak i Firestore //
 useEffect(() => {
 
   const saveStreak = async () => {
@@ -115,32 +127,39 @@ useEffect(() => {
 
       setGoalReached(true)
       playSound()
-
-      //  VISER KAMERA KUN HER
       setShowCamera(true)
 
-      // ✅ GEMMER STREAK
       await addDoc(collection(database, "streaks"), {
         userId: userId,
         date: new Date().toISOString().split("T")[0]
       })
 
-      // ✅ GEMMER HISTORIK (OGSÅ SELVOM DU IKKE TAGER BILLEDE)
-      await addDoc(collection(database, "history"), {
-        userId: userId,
-        date: new Date().toISOString().split("T")[0],
-        steps: steps,
-        goal: Number(goal),
-        image: null,
-        reached: true
-      })
+      const today = new Date().toISOString().split("T")[0]
+
+      const q = query(
+        collection(database, "history"),
+        where("userId", "==", userId),
+        where("date", "==", today)
+      )
+
+      const snap = await getDocs(q)
+
+      if (snap.empty) {
+        await addDoc(collection(database, "history"), {
+          userId: userId,
+          date: today,
+          steps: steps,
+          goal: Number(goal),
+          image: null,
+          reached: true
+        })
+      }
     }
   }
 
   saveStreak()
 
-}, [steps])
-
+}, [steps, goalReached])
 
 
 //tilladelse til kamera
@@ -150,14 +169,6 @@ useEffect(() => {
   })
 }, [])
 
-// 🔊 afspiller lyd 
-async function playSound()
-{
-  const { sound } = await Audio.Sound.createAsync(
-  require('./assets/success.mp3')
-  );
-  await sound.playAsync(); 
-}
 
 // useEffect der loader historik,streak og mål når userId ændres
 useEffect(() => {
@@ -174,6 +185,16 @@ useEffect(() => {
   setGoalReached(false)
 }, [])
 
+useEffect(() => {
+  const loadLocalGoal = async () => {
+    const savedGoal = await AsyncStorage.getItem("userGoal")
+    if (savedGoal) {
+      setGoal(savedGoal)
+    }
+  }
+
+  loadLocalGoal()
+}, [])
 
 
 
@@ -194,27 +215,69 @@ async function loadStreak()
 
 
 
-// TAGER BILLEDE (KAMERA)
+// 🔊 afspiller lyd 
+async function playSound()
+{
+  const { sound } = await Audio.Sound.createAsync(
+  require('./assets/success.mp3')
+  );
+  await sound.playAsync(); 
+}
+
+
+//  tager billede med kamera og gemmer i Firestore
 async function takePicture() {
-  if (cameraRef.current) {
-    const result = await cameraRef.current.takePictureAsync()
-    setPhoto(result.uri)
 
+  // ✅ FÅ TILLADELSE
+  const permission = await ImagePicker.requestCameraPermissionsAsync()
 
-    // Alt det
-    await addDoc(collection(database, "history"), {
-      userId: userId,
-      date: new Date().toISOString().split("T")[0],// gemmer kun dato, ikke tid
-      steps: steps,
-      goal: Number(goal),
-      image: result.uri, // gemmer billede i Firestore
-      reached: true
-    })
+  if (!permission.granted) {
+    alert("Tillad kamera adgang!")
+    return
+  }
+
+  let result = await ImagePicker.launchCameraAsync({
+    mediaTypes: ImagePicker.MediaType.Images,
+    quality: 0.5,
+  })
+
+  if (!result.canceled) {
+
+    const imageUri = result.assets[0].uri
+    const today = new Date().toISOString().split("T")[0]
+
+    const q = query(
+      collection(database, "history"),
+      where("userId", "==", userId),
+      where("date", "==", today)
+    )
+
+    const querySnapshot = await getDocs(q)
+
+    if (querySnapshot.empty) {
+      await addDoc(collection(database, "history"), {
+        userId: userId,
+        date: today,
+        steps: steps,
+        goal: Number(goal),
+        image: imageUri,
+        reached: true
+      })
+    } else {
+      querySnapshot.forEach(async (d) => {
+        const ref = doc(database, "history", d.id)
+
+        await updateDoc(ref, {
+          image: imageUri
+        })
+      })
+    }
 
     setShowCamera(false)
     loadHistory()
   }
 }
+
 
 // HENTER HISTORIK FRA FIRESTORE
 async function loadHistory() {
@@ -237,8 +300,9 @@ async function loadHistory() {
   setHistory(list)
 }
 
-// HENTER SENESTE MÅL FRA FIRESTORE
 
+
+// HENTER SENESTE MÅL FRA FIRESTORE
 async function loadGoal() {
 
   const q = query(
@@ -266,21 +330,26 @@ async function loadGoal() {
 }
 
 
-
-
-// log ind
-async function login() {
+// GEMMER MÅL I FIRESTORE og AsyncStorage
+ async function saveGoal() {
   try {
-    const userCredential = await signInWithEmailAndPassword(
-      auth,
-      enteredEmail,
-      enteredPassword
-    )
-    console.log("logget ind " + userCredential.user.uid)
+    await addDoc(collection(database, "goals"), {
+      userId: userId,
+      date: new Date().toISOString().split("T")[0],  
+      email: auth.currentUser.email,
+      goal: Number(goal)
+    })
+
+    // ✅ GEM LOKALT
+    await AsyncStorage.setItem("userGoal", goal)
+
+    alert("Mål gemt!")
   } catch (error) {
-    console.log("login fejl " + error)
+    alert("Fejl: " + error.message)
   }
 }
+
+
 
 // opret bruger
 async function signup() {
@@ -304,20 +373,21 @@ async function signup() {
   }
 }
 
-//  Gemmer DAGLIGT MÅL
-async function saveGoal() {
+
+// log ind 
+async function login() {
   try {
-    await addDoc(collection(database, "goals"), {
-      userId: userId,
-      date: new Date().toISOString().split("T")[0],  
-      email: auth.currentUser.email,
-      goal: Number(goal)
-    })
-    alert("Mål gemt!")
+    const userCredential = await signInWithEmailAndPassword(
+      auth,
+      enteredEmail,
+      enteredPassword
+    )
+    console.log("logget ind " + userCredential.user.uid)
   } catch (error) {
-    alert("Fejl: " + error.message)
+    console.log("login fejl " + error)
   }
 }
+
 
 // log ud
 async function sign_out() {
@@ -326,8 +396,10 @@ async function sign_out() {
 
 
 
-// UI RENDERING
 
+
+
+// UI RENDERING //
 return (
 <View style={styles.container}>
 
@@ -399,19 +471,36 @@ return (
       </>
     )}
 
-{/* VISER KAMERA NÅR MÅL ER NÅET */}
+{/* KAMERA */}
 {showCamera && (
-  <View style={{flex: 1}}>
-    <Camera ref={cameraRef} style={{flex: 1}} />
+  <View style={styles.cameraOverlay}>
 
-    <Button title="Tag billede" onPress={takePicture} />
+    <View style={styles.cameraBox}>
 
-    <Button
-      title="Luk kamera"
-      onPress={() => setShowCamera(false)}
-    />
+      <Text style={styles.goalTitle}>
+        📷 Tag et billede
+      </Text>
+
+      <TouchableOpacity 
+        style={styles.cameraButton}
+        onPress={takePicture}
+      >
+        <Text style={styles.cameraText}>Tag billede</Text>
+      </TouchableOpacity>
+
+      <TouchableOpacity 
+        style={styles.cameraCloseButton}
+        onPress={() => setShowCamera(false)}
+      >
+        <Text style={styles.cameraText}>Luk kamera</Text>
+      </TouchableOpacity>
+
+    </View>
+
   </View>
 )}
+
+
 
 
 {/* MENU */}
@@ -427,6 +516,8 @@ return (
     <Button title="Log ud" onPress={sign_out} />
   </View>
 )}
+
+
 
 {/* TIL AT SÆTTE MÅL */}
 {showGoalInput && (
@@ -609,6 +700,48 @@ goalInput: {
   borderRadius: 10,
   marginBottom: 15,
   textAlign: "center"
+}, 
+
+
+cameraOverlay: {
+  position: "absolute",
+  top: 0,
+  left: 0,
+  right: 0,
+  bottom: 0,
+  backgroundColor: "rgba(0,0,0,0.4)",
+  justifyContent: "center",
+  alignItems: "center"
+},
+
+cameraBox: {
+  backgroundColor: "white",
+  padding: 25,
+  borderRadius: 20,
+  width: "80%",
+  alignItems: "center"
+},
+
+cameraButton: {
+  backgroundColor: "#2ecc71",
+  padding: 15,
+  borderRadius: 10,
+  marginBottom: 10,
+  width: "100%",
+  alignItems: "center"
+},
+
+cameraCloseButton: {
+  backgroundColor: "#e74c3c",
+  padding: 15,
+  borderRadius: 10,
+  width: "100%",
+  alignItems: "center"
+},
+
+cameraText: {
+  color: "white",
+  fontWeight: "bold"
 }
 
 });
