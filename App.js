@@ -1,8 +1,9 @@
 import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Text, View, Button, TextInput, Platform, TouchableOpacity } from 'react-native';
+import { StyleSheet, Text, View, Button, TextInput, Platform, TouchableOpacity, ScrollView } from 'react-native';
 import { useState, useEffect } from 'react';
-import { app, database} from './firebase';
+import { app, database, storage } from './firebase'; // storage tilføjet
 import { addDoc, collection } from 'firebase/firestore'
+import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage' // til at uploade billeder til Firebase Storage
 
 import { 
   getAuth,
@@ -27,7 +28,6 @@ import { updateDoc, doc } from 'firebase/firestore'
 import * as ImagePicker from 'expo-image-picker'
 
 
-
 //Login og auth er forskelligt på web og nativenpx expo install expo-av
 let auth 
 if (Platform.OS === "web") {
@@ -38,8 +38,6 @@ if (Platform.OS === "web") {
     persistence: getReactNativePersistence(AsyncStorage)
   })
 }
-
-
 
 
 export default function App() {
@@ -60,15 +58,12 @@ export default function App() {
   const [history, setHistory] = useState([]) // state til at gemme historik af mål og skridt
   const [photo, setPhoto] = useState(null) // state til at gemme det tagne billede
 
-  // 🟢 NYT UI STATE
+  //  NYT UI STATE
   const [showMenu, setShowMenu] = useState(false)
   const [activeTab, setActiveTab] = useState("today")
 
   const cameraRef = useRef(null) // ref til kameraet
-
-
-
-
+  const [editingDate, setEditingDate] = useState(null) // state til at holde styr på hvilken dato der redigeres på (for at kunne gemme billede på den rigtige dag i historikken)
 
 
 //ALLE USEEFFECTS samlet her for bedre overblik
@@ -84,7 +79,6 @@ export default function App() {
     })
     return () => { unsubscribe() }
   }, [])
-
 
 
 // useEffect der henter skridt og lytter efter nye skridt
@@ -119,47 +113,58 @@ useEffect(() => {
 
 }, [])
 
-//  useEffect der tjekker om mål er nået, og hvis ja, spiller lyd, viser kamera og gemmer streak i Firestore //
+//  useEffect der tjekker om mål er nået, og hvis ja, spiller lyd, viser kamera og gemmer i Firestore
 useEffect(() => {
 
   const saveStreak = async () => {
-    if (goal != "" && steps >= Number(goal) && !goalReached) {
+    if (goal != "" && steps >= Number(goal) && !goalReached && userId) {
 
-      setGoalReached(true)
-      playSound()
-      setShowCamera(true)
-
-      await addDoc(collection(database, "streaks"), {
-        userId: userId,
-        date: new Date().toISOString().split("T")[0]
-      })
-
+      // tjek om der allerede er en history for i dag
       const today = new Date().toISOString().split("T")[0]
-
       const q = query(
         collection(database, "history"),
         where("userId", "==", userId),
         where("date", "==", today)
       )
-
       const snap = await getDocs(q)
 
-      if (snap.empty) {
-        await addDoc(collection(database, "history"), {
-          userId: userId,
-          date: today,
-          steps: steps,
-          goal: Number(goal),
-          image: null,
-          reached: true
-        })
+      // hvis der allerede er en post for i dag, sæt bare goalReached til true og stop
+      if (!snap.empty) {
+        setGoalReached(true)
+        return
       }
+
+      // ellers opret ny streak og history
+      setGoalReached(true)
+      playSound()
+      setEditingDate(null)
+      setShowCamera(true)
+
+      const today2 = new Date().toISOString().split("T")[0]
+
+      await addDoc(collection(database, "streaks"), {
+        userId: userId,
+        date: today2
+      })
+
+      await addDoc(collection(database, "history"), {
+        userId: userId,
+        date: today2,
+        steps: steps,
+        goal: Number(goal),
+        image: null,
+        reached: true
+      })
+
+      loadStreak()
+      loadHistory()
     }
   }
 
   saveStreak()
 
-}, [steps, goalReached])
+}, [steps, goalReached, userId, goal])
+
 
 
 //tilladelse til kamera
@@ -170,7 +175,7 @@ useEffect(() => {
 }, [])
 
 
-// useEffect der loader historik,streak og mål når userId ændres
+// useEffect der loader historik, streak og mål når userId ændres
 useEffect(() => {
   if (userId) {
     loadHistory()
@@ -180,9 +185,18 @@ useEffect(() => {
 }, [userId])
 
 
-//  RESETTER goalReached hver gang app starter
+// RESETTER goalReached hvis det er en ny dag
 useEffect(() => {
-  setGoalReached(false)
+  const checkDate = async () => {
+    const today = new Date().toISOString().split("T")[0]
+    const lastDate = await AsyncStorage.getItem("lastGoalDate")
+    if (lastDate !== today) {
+      // ny dag - reset så målet kan nås igen
+      setGoalReached(false)
+      await AsyncStorage.setItem("lastGoalDate", today)
+    }
+  }
+  checkDate()
 }, [])
 
 useEffect(() => {
@@ -197,84 +211,72 @@ useEffect(() => {
 }, [])
 
 
-
-
-
-
 //Alle FUNKTIONER samlet her for bedre overblik
 
 // HENTER STREAKS FRA FIRESTORE
-async function loadStreak()
- {  const q = query(   
-   collection(database, "streaks"),  
-     where("userId", "==", userId)  ) 
-     
-     const querySnapshot = await getDocs(q) 
-
-      setStreak(querySnapshot.size)}
-
+async function loadStreak() {
+  const q = query(   
+    collection(database, "streaks"),  
+    where("userId", "==", userId)
+  ) 
+  const querySnapshot = await getDocs(q) 
+  setStreak(querySnapshot.size)
+}
 
 
 // 🔊 afspiller lyd 
-async function playSound()
-{
+async function playSound() {
   const { sound } = await Audio.Sound.createAsync(
-  require('./assets/success.mp3')
+    require('./assets/success.mp3')
   );
   await sound.playAsync(); 
 }
 
 
-//  tager billede med kamera og gemmer i Firestore
-async function takePicture() {
-
-  // ✅ FÅ TILLADELSE
+// tager billede og uploader til Firebase Storage - gemmer URL i Firestore
+async function takePicture(targetDate) {
   const permission = await ImagePicker.requestCameraPermissionsAsync()
-
-  if (!permission.granted) {
-    alert("Tillad kamera adgang!")
-    return
-  }
+  if (!permission.granted) { alert("Tillad kamera adgang!"); return }
 
   let result = await ImagePicker.launchCameraAsync({
-    mediaTypes: ImagePicker.MediaType.Images,
-    quality: 0.5,
+    mediaTypes: ['images'],
+    quality: 0.3,
   })
 
   if (!result.canceled) {
+    try {
+      const imageUri = result.assets[0].uri
 
-    const imageUri = result.assets[0].uri
-    const today = new Date().toISOString().split("T")[0]
+      // henter billedet som blob så det kan uploades til Firebase Storage
+      const response = await fetch(imageUri)
+      const blob = await response.blob()
 
-    const q = query(
-      collection(database, "history"),
-      where("userId", "==", userId),
-      where("date", "==", today)
-    )
+      // opretter en unik filsti i Storage med userId og tidsstempel
+      const filename = `images/${userId}/${Date.now()}.jpg`
+      const imageRef = storageRef(storage, filename)
 
-    const querySnapshot = await getDocs(q)
+      // uploader billedet til Firebase Storage
+      await uploadBytes(imageRef, blob)
 
-    if (querySnapshot.empty) {
+      // henter den offentlige URL til billedet
+      const downloadURL = await getDownloadURL(imageRef)
+
+      const dateToSave = targetDate || new Date().toISOString().split("T")[0]
+
+      // gemmer URL i Firestore history
       await addDoc(collection(database, "history"), {
-        userId: userId,
-        date: today,
-        steps: steps,
-        goal: Number(goal),
-        image: imageUri,
-        reached: true
+        userId, date: dateToSave,
+        steps, goal: Number(goal),
+        image: downloadURL, reached: true
       })
-    } else {
-      querySnapshot.forEach(async (d) => {
-        const ref = doc(database, "history", d.id)
 
-        await updateDoc(ref, {
-          image: imageUri
-        })
-      })
+      setEditingDate(null)
+      setShowCamera(false)
+      loadHistory()
+
+    } catch (error) {
+      alert("Fejl: " + error.message)
     }
-
-    setShowCamera(false)
-    loadHistory()
   }
 }
 
@@ -291,15 +293,10 @@ async function loadHistory() {
   const list = []
   querySnapshot.forEach(doc => {
     list.push(doc.data())
-
-
-  
-
   })
-    list.sort((a, b) => b.date.localeCompare(a.date))
+  list.sort((a, b) => b.date.localeCompare(a.date))
   setHistory(list)
 }
-
 
 
 // HENTER SENESTE MÅL FRA FIRESTORE
@@ -331,7 +328,7 @@ async function loadGoal() {
 
 
 // GEMMER MÅL I FIRESTORE og AsyncStorage
- async function saveGoal() {
+async function saveGoal() {
   try {
     await addDoc(collection(database, "goals"), {
       userId: userId,
@@ -340,7 +337,7 @@ async function loadGoal() {
       goal: Number(goal)
     })
 
-    // ✅ GEM LOKALT
+    // GEM LOKALT
     await AsyncStorage.setItem("userGoal", goal)
 
     alert("Mål gemt!")
@@ -348,7 +345,6 @@ async function loadGoal() {
     alert("Fejl: " + error.message)
   }
 }
-
 
 
 // opret bruger
@@ -362,7 +358,7 @@ async function signup() {
 
     alert("Oprettet ny bruger: " + userCredential.user.uid)
 
-    // 🔵 gemmer bruger i Firestore
+    //GEMMER bruger i Firestore
     await addDoc(collection(database, "users"), {
       userId: userCredential.user.uid,
       email: enteredEmail
@@ -382,9 +378,9 @@ async function login() {
       enteredEmail,
       enteredPassword
     )
-    console.log("logget ind " + userCredential.user.uid)
+    alert("logget ind " + userCredential.user.uid)
   } catch (error) {
-    console.log("login fejl " + error)
+    alert("login fejl " + error.message)
   }
 }
 
@@ -393,10 +389,6 @@ async function login() {
 async function sign_out() {
   await signOut(auth)
 }
-
-
-
-
 
 
 // UI RENDERING //
@@ -420,7 +412,6 @@ return (
 {/* hvis user ER logget ind */}
 { userId &&
   <>
-
 
     {/* I DAG TAB */}
     {activeTab === "today" && (
@@ -449,27 +440,30 @@ return (
       </>
     )}
 
-
-    {/* HISTORIK TAB */}
-    {activeTab === "history" && (
-      <>
-        {history.map((item, index) => (
-          <View key={index} style={styles.historyCard}>
-
-            <Text>{item.date}</Text>
-            <Text>{item.steps} skridt</Text>
-
-            {item.image && (
-              <Image
-                source={{ uri: item.image }}
-                style={{ width: 100, height: 100 }}
-              />
-            )}
-
-          </View>
-        ))}
-      </>
-    )}
+{/* HISTORIK TAB */}
+{activeTab === "history" && (
+  <ScrollView style={{ width: "100%", marginBottom: 80 }}>
+    {history.map((item, index) => (
+      <View key={index} style={styles.historyCard}>
+        <Text>{item.date}</Text>
+        <Text>{item.steps} skridt</Text>
+        {item.image ? (
+          <Image source={{ uri: item.image }} style={{ width: 100, height: 100 }} />
+        ) : (
+          <TouchableOpacity
+            style={styles.cameraButton}
+            onPress={() => {
+              setEditingDate(item.date)
+              setShowCamera(true)
+            }}
+          >
+            <Text style={styles.cameraText}>📷 Tilføj billede</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+    ))}
+  </ScrollView>
+)}
 
 {/* KAMERA */}
 {showCamera && (
@@ -481,16 +475,16 @@ return (
         📷 Tag et billede
       </Text>
 
-      <TouchableOpacity 
+      <TouchableOpacity
         style={styles.cameraButton}
-        onPress={takePicture}
+        onPress={() => takePicture(editingDate)}
       >
         <Text style={styles.cameraText}>Tag billede</Text>
       </TouchableOpacity>
 
       <TouchableOpacity 
         style={styles.cameraCloseButton}
-        onPress={() => setShowCamera(false)}
+        onPress={() => { setShowCamera(false); setEditingDate(null) }} // nulstil dato når man lukker
       >
         <Text style={styles.cameraText}>Luk kamera</Text>
       </TouchableOpacity>
@@ -499,8 +493,6 @@ return (
 
   </View>
 )}
-
-
 
 
 {/* MENU */}
@@ -516,7 +508,6 @@ return (
     <Button title="Log ud" onPress={sign_out} />
   </View>
 )}
-
 
 
 {/* TIL AT SÆTTE MÅL */}
@@ -556,7 +547,6 @@ return (
 )}
 
 
-
 {/* 🔵 BOTTOM TABS */}
 <View style={styles.tabBar}>
   <TouchableOpacity onPress={() => setActiveTab("today")}>
@@ -577,18 +567,16 @@ return (
 }
 
 
-
 // STYLES
 const styles = StyleSheet.create({
-
 
 container: {
   flex: 1,
   backgroundColor: '#f2f2f2',
   alignItems: 'center',
-  justifyContent: 'center'
+  justifyContent: 'flex-start',
+  paddingTop: 60
 },
-
 
 input: {
   borderWidth: 1,
@@ -596,7 +584,6 @@ input: {
   margin: 5,
   padding: 5,
 },
-
 
 card: {
   backgroundColor: "white",
@@ -615,7 +602,6 @@ steps: {
   fontSize: 50,
   fontWeight: "bold"
 },
-
 
 goal: {
   fontSize: 16,
@@ -665,13 +651,11 @@ tabBar: {
   backgroundColor: "white"
 },
 
-
 goalTitle: {
   fontSize: 20,
   fontWeight: "bold",
   marginBottom: 15
 },
-
 
 overlay: {
   position: "absolute",
@@ -679,7 +663,7 @@ overlay: {
   left: 0,
   right: 0,
   bottom: 0,
-  backgroundColor: "rgba(0,0,0,0.4)", // 🔥 mørk baggrund
+  backgroundColor: "rgba(0,0,0,0.4)", // mørk baggrund
   justifyContent: "center",
   alignItems: "center"
 },
@@ -701,7 +685,6 @@ goalInput: {
   marginBottom: 15,
   textAlign: "center"
 }, 
-
 
 cameraOverlay: {
   position: "absolute",
